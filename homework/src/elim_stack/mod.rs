@@ -4,6 +4,7 @@ mod base;
 mod elim;
 mod treiber_stack;
 
+#[allow(unused_imports)]
 pub use base::Stack;
 
 /// Elimination-backoff stack based on Treiber's stack.

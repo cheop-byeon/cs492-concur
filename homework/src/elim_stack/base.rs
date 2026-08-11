@@ -6,9 +6,11 @@ use crossbeam_epoch::{pin, Atomic, Guard, Owned};
 use rand::{Rng, thread_rng};
 
 pub const ELIM_SIZE: usize = 16;
+#[allow(dead_code)]
 pub const ELIM_DELAY: time::Duration = time::Duration::from_millis(10);
 
 #[inline]
+#[allow(dead_code)]
 pub fn get_random_elim_index() -> usize {
     thread_rng().gen::<usize>() % ELIM_SIZE
 }
@@ -64,6 +66,7 @@ pub trait Stack<T>: Default {
 #[derive(Debug)]
 pub struct ElimStack<T, S: Stack<T>> {
     pub(crate) inner: S,
+    #[allow(dead_code)]
     pub(crate) slots: [Atomic<S::PushReq>; ELIM_SIZE],
     _marker: PhantomData<T>,
 }

@@ -16,7 +16,6 @@ pub struct Art<V> {
 
 #[derive(Debug)]
 struct Cursor<'a, V> {
-    depth: usize,
     parent: Option<&'a mut NodeBox<V>>,
     child: &'a mut NodeBox<V>,
     index: u8,
@@ -44,7 +43,72 @@ impl<'a, V, I: 'a + Iterator<Item = u8> + DoubleEndedIterator> Entry<'a, V, I> {
     where
         F: FnOnce() -> V,
     {
-        unimplemented!()
+        let child_ptr: *mut NodeBox<V> = self.cursor.child;
+
+        if self.key.peek().is_none() {
+            let existing = {
+                let (header, body) = unsafe { (*child_ptr).deref_mut().unwrap() };
+                assert_eq!(self.cursor.length, header.length());
+                body.right().map(|v| v as *mut V)
+            };
+
+            if let Some(v) = existing {
+                return Err((unsafe { &mut *v }, f));
+            }
+        }
+
+        // Split the current node if only a prefix of its compressed key was matched.
+        let (header_length, prefix) = {
+            let (header, _) = unsafe { (*child_ptr).deref().unwrap() };
+            (
+                header.length(),
+                header.key()[..usize::from(self.cursor.length)].to_vec(),
+            )
+        };
+        if self.cursor.length < header_length {
+            let new_key = *self.key.peek().unwrap();
+            let (new_child, result) = NodeBox::new_path(self.key.by_ref(), f);
+
+            let mut old_child = unsafe { ptr::read(child_ptr) };
+            old_child
+                .deref_mut()
+                .unwrap()
+                .0
+                .shrink_key(self.cursor.length);
+            let old_key = old_child.deref().unwrap().0.key()[0];
+
+            let header = NodeHeader::new(&prefix).unwrap();
+            let child = NodeBox::newi(
+                header,
+                vec![(old_key, old_child), (new_key, new_child)],
+                0,
+            );
+            unsafe {
+                ptr::write(child_ptr, child);
+                return Ok(&mut *(result as *mut V));
+            }
+        }
+
+        // Fully matched current node: insert the remaining path as a new child.
+        let key = *self.key.peek().unwrap();
+        let (child, result) = NodeBox::new_path(self.key.by_ref(), f);
+
+        let update_result = {
+            let (_, body) = unsafe { (*child_ptr).deref_mut().unwrap() };
+            let base = body.left().unwrap();
+            base.update(key, child)
+        };
+        if let Err(child) = update_result {
+            let node = unsafe { ptr::read(child_ptr) };
+            let (header, mut children): (NodeHeader, Vec<(u8, NodeBox<V>)>) = node.into();
+            children.push((key, child));
+            let min_size = children.len();
+            unsafe {
+                ptr::write(child_ptr, NodeBox::newi(header, children, min_size));
+            }
+        }
+
+        unsafe { Ok(&mut *(result as *mut V)) }
     }
 
     /// Inserts the given value if the entry is vacant.
@@ -74,7 +138,15 @@ impl<'a, V, I: 'a + Iterator<Item = u8> + DoubleEndedIterator> Entry<'a, V, I> {
     /// Returns `Ok(v)` if the entry contains a value, `v`; `Err(())` if the entry does not contain
     /// a value.
     pub fn delete(mut self) -> Result<V, ()> {
-        unimplemented!()
+        if self.lookup().is_none() {
+            return Err(());
+        }
+
+        let parent = self.cursor.parent.ok_or(())?;
+        let (_, body) = parent.deref_mut().ok_or(())?;
+        let base = body.left().ok_or(())?;
+        let child = base.delete(self.cursor.index)?;
+        Ok(child.into_value())
     }
 
     /// Lookups the entry's value.
@@ -113,7 +185,46 @@ impl<V> Art<V> {
     where
         I: 'a + Iterator<Item = u8>,
     {
-        unimplemented!()
+        let mut parent: Option<*mut NodeBox<V>> = None;
+        let mut child: *mut NodeBox<V> = &mut self.root;
+        let mut index = 0;
+
+        loop {
+            let (header, body) = unsafe { (*child).deref_mut().unwrap() };
+            let mut length = 0;
+
+            for k in header.key() {
+                if key.peek().copied() != Some(*k) {
+                    return Cursor {
+                        parent: parent.map(|p| unsafe { &mut *p }),
+                        child: unsafe { &mut *child },
+                        index,
+                        length,
+                    };
+                }
+
+                key.next();
+                length += 1;
+            }
+
+            let next = key.peek().copied();
+            let base = body.left();
+            if let (Some(k), Some(base)) = (next, base) {
+                if let Some((i, c)) = base.lookup_mut(k) {
+                    parent = Some(child);
+                    child = c;
+                    index = i;
+                    continue;
+                }
+            }
+
+            return Cursor {
+                parent: parent.map(|p| unsafe { &mut *p }),
+                child: unsafe { &mut *child },
+                index,
+                length,
+            };
+        }
     }
 
     /// Creates an entry.
