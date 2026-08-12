@@ -35,6 +35,10 @@ pub struct Entry<'a, V, I: Iterator<Item = u8> + DoubleEndedIterator> {
 impl<'a, V, I: 'a + Iterator<Item = u8> + DoubleEndedIterator> Entry<'a, V, I> {
     /// Inserts the generated value if the entry is vacant.
     ///
+    /// This follows the paper’s pessimistic path-compression strategy: when the current node’s
+    /// compressed key partially matches the remaining search key, the compressed prefix is split into
+    /// a new parent node and the old path is retained as the sibling child.
+    ///
     /// Returns `Ok(v)` if inserted, where `v` is a mutable reference to the inserted value;
     /// `Err((v, f))` if not inserted, where `v` is a mutable reference to the existing value and
     /// `f` is the given value generator.
@@ -46,63 +50,62 @@ impl<'a, V, I: 'a + Iterator<Item = u8> + DoubleEndedIterator> Entry<'a, V, I> {
         let child_ptr: *mut NodeBox<V> = self.cursor.child;
 
         if self.key.peek().is_none() {
-            let existing = {
-                let (header, body) = unsafe { (*child_ptr).deref_mut().unwrap() };
+            let existing = unsafe {
+                let (header, body) = (*child_ptr).deref_mut().unwrap();
                 assert_eq!(self.cursor.length, header.length());
                 body.right().map(|v| v as *mut V)
             };
-
             if let Some(v) = existing {
                 return Err((unsafe { &mut *v }, f));
             }
         }
 
-        // Split the current node if only a prefix of its compressed key was matched.
-        let (header_length, prefix) = {
-            let (header, _) = unsafe { (*child_ptr).deref().unwrap() };
-            (
-                header.length(),
-                header.key()[..usize::from(self.cursor.length)].to_vec(),
-            )
+        let header_len = unsafe {
+            let (header, _) = (*child_ptr).deref().unwrap();
+            header.length() as usize
         };
-        if self.cursor.length < header_length {
+
+        if (self.cursor.length as usize) < header_len {
+            let prefix = unsafe {
+                let (header, _) = (*child_ptr).deref().unwrap();
+                header.key()[..usize::from(self.cursor.length)].to_vec()
+            };
             let new_key = *self.key.peek().unwrap();
             let (new_child, result) = NodeBox::new_path(self.key.by_ref(), f);
 
             let mut old_child = unsafe { ptr::read(child_ptr) };
-            old_child
-                .deref_mut()
-                .unwrap()
-                .0
-                .shrink_key(self.cursor.length);
+            {
+                let (header, _) = old_child.deref_mut().unwrap();
+                header.shrink_key(self.cursor.length);
+            }
             let old_key = old_child.deref().unwrap().0.key()[0];
 
-            let header = NodeHeader::new(&prefix).unwrap();
-            let child = NodeBox::newi(
-                header,
+            let parent_header = NodeHeader::new(&prefix).unwrap();
+            let parent = NodeBox::newi(
+                parent_header,
                 vec![(old_key, old_child), (new_key, new_child)],
                 0,
             );
             unsafe {
-                ptr::write(child_ptr, child);
-                return Ok(&mut *(result as *mut V));
+                ptr::write(child_ptr, parent);
             }
+            return unsafe { Ok(&mut *(result as *mut V)) };
         }
 
-        // Fully matched current node: insert the remaining path as a new child.
         let key = *self.key.peek().unwrap();
-        let (child, result) = NodeBox::new_path(self.key.by_ref(), f);
+        let (new_child, result) = NodeBox::new_path(self.key.by_ref(), f);
 
-        let update_result = {
-            let (_, body) = unsafe { (*child_ptr).deref_mut().unwrap() };
+        let update = unsafe {
+            let (_, body) = (*child_ptr).deref_mut().unwrap();
             let base = body.left().unwrap();
-            base.update(key, child)
+            base.update(key, new_child)
         };
-        if let Err(child) = update_result {
+
+        if let Err(new_child) = update {
             let node = unsafe { ptr::read(child_ptr) };
             let (header, mut children): (NodeHeader, Vec<(u8, NodeBox<V>)>) = node.into();
-            children.push((key, child));
             let min_size = children.len();
+            children.push((key, new_child));
             unsafe {
                 ptr::write(child_ptr, NodeBox::newi(header, children, min_size));
             }
@@ -138,15 +141,34 @@ impl<'a, V, I: 'a + Iterator<Item = u8> + DoubleEndedIterator> Entry<'a, V, I> {
     /// Returns `Ok(v)` if the entry contains a value, `v`; `Err(())` if the entry does not contain
     /// a value.
     pub fn delete(mut self) -> Result<V, ()> {
-        if self.lookup().is_none() {
+        if self.key.peek().is_some() {
             return Err(());
         }
 
-        let parent = self.cursor.parent.ok_or(())?;
-        let (_, body) = parent.deref_mut().ok_or(())?;
-        let base = body.left().ok_or(())?;
-        let child = base.delete(self.cursor.index)?;
-        Ok(child.into_value())
+        let child_ptr: *mut NodeBox<V> = self.cursor.child;
+        unsafe {
+            let (header, body) = (*child_ptr).deref().unwrap();
+            assert_eq!(self.cursor.length, header.length());
+            if body.right().is_some() {
+                if self.cursor.parent.is_none() {
+                    let node = ptr::read(child_ptr);
+                    let value = node.into_value();
+                    ptr::write(child_ptr, NodeBox::newi(NodeHeader::default(), vec![], 256));
+                    return Ok(value);
+                }
+
+                let parent = self.cursor.parent.unwrap();
+                let (_, body) = parent.deref_mut().unwrap();
+                let base = body.left().unwrap();
+                let removed = base.delete(self.cursor.index)?;
+                if removed.is_null() {
+                    return Err(());
+                }
+                return Ok(removed.into_value());
+            }
+        }
+
+        Err(())
     }
 
     /// Lookups the entry's value.
